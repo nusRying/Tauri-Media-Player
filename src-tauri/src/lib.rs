@@ -1,7 +1,7 @@
 mod server;
 
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use tauri::{Manager, path::BaseDirectory};
 
 #[tauri::command]
 async fn create_pip_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
@@ -27,6 +27,17 @@ async fn get_video_metadata(path: String) -> Result<serde_json::Value, String> {
     server::get_metadata(&path).await
 }
 
+#[tauri::command]
+async fn take_screenshot(app: tauri::AppHandle, path: String, time: f64) -> Result<String, String> {
+    let pictures_dir = app.path().resolve_directory(BaseDirectory::Picture, "").map_err(|e| e.to_string())?;
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let out_path = pictures_dir.join(format!("snapshot_{}.jpg", timestamp));
+    let out_str = out_path.to_str().ok_or("Invalid path")?;
+    
+    server::take_snapshot(&path, time, out_str).await?;
+    Ok(out_str.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let stream_state = Arc::new(Mutex::new(server::StreamState {
@@ -45,7 +56,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![create_pip_window, get_video_metadata])
+        .invoke_handler(tauri::generate_handler![create_pip_window, get_video_metadata, take_screenshot])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

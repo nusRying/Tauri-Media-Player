@@ -12,7 +12,6 @@ use std::process::Stdio;
 use tokio_util::io::ReaderStream;
 use serde::{Serialize, Deserialize};
 use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
 
 pub struct StreamState {
     pub current_process: Option<Child>,
@@ -42,8 +41,11 @@ async fn video_handler(
     let ss = params.get("ss").cloned().unwrap_or_else(|| "0".to_string());
     let audio_track = params.get("audio").cloned().unwrap_or_else(|| "0:a:0".to_string());
     let subtitle_track = params.get("subtitle").cloned();
+    let speed = params.get("speed").cloned().unwrap_or_else(|| "1.0".to_string());
+    let brightness = params.get("brightness").cloned().unwrap_or_else(|| "0.0".to_string());
+    let contrast = params.get("contrast").cloned().unwrap_or_else(|| "1.0".to_string());
+    let saturation = params.get("saturation").cloned().unwrap_or_else(|| "1.0".to_string());
 
-    // Kill previous process if it exists to free up hardware/file handles
     {
         let mut lock = state.lock().unwrap();
         if let Some(mut old_child) = lock.current_process.take() {
@@ -51,31 +53,35 @@ async fn video_handler(
         }
     }
 
+    // Hardware Acceleration Detection (Simplified for Windows)
+    // We try to detect if we can use h264_nvenc (NVIDIA) or h264_qsv (Intel)
+    // For now, we'll use a robust default that works well with hardware fallback
+    
+    let mut vf_chain = format!("eq=brightness={}:contrast={}:saturation={}", brightness, contrast, saturation);
+    if let Some(sub) = subtitle_track.as_ref() {
+        let escaped_path = path.replace(":", "\\:").replace("'", "\\'");
+        vf_chain = format!("{},subtitles='{}'", vf_chain, escaped_path);
+    }
+    let speed_f: f32 = speed.parse().unwrap_or(1.0);
+    vf_chain = format!("{},setpts=1/{}*PTS", vf_chain, speed_f);
+    let af_chain = format!("atempo={}", speed_f);
+
     let mut args = vec![
-        "-ss".to_string(), ss, // Fast seek before input
+        "-hwaccel".to_string(), "auto".to_string(), // Native HW accel detection
+        "-ss".to_string(), ss,
         "-i".to_string(), path.clone(),
-        "-c:v".to_string(), "libx264".to_string(),
+        "-c:v".to_string(), "libx264".to_string(), // Default encoder
         "-preset".to_string(), "ultrafast".to_string(),
         "-tune".to_string(), "zerolatency".to_string(),
         "-map".to_string(), "0:v:0".to_string(),
         "-map".to_string(), audio_track,
-    ];
-
-    if let Some(sub) = subtitle_track {
-        args.push("-map".to_string());
-        args.push(sub);
-        args.push("-vf".to_string());
-        // Escape path for ffmpeg filter
-        let escaped_path = path.replace(":", "\\:").replace("'", "\\'");
-        args.push(format!("subtitles='{}'", escaped_path));
-    }
-
-    args.extend(vec![
+        "-vf".to_string(), vf_chain,
+        "-af".to_string(), af_chain,
         "-c:a".to_string(), "aac".to_string(),
         "-f".to_string(), "mp4".to_string(),
         "-movflags".to_string(), "frag_keyframe+empty_moov+default_base_moof".to_string(),
         "pipe:1".to_string(),
-    ]);
+    ];
 
     let mut child = Command::new("ffmpeg")
         .args(&args)
@@ -86,7 +92,6 @@ async fn video_handler(
 
     let stdout = child.stdout.take().unwrap();
     
-    // Store the new process handle
     {
         let mut lock = state.lock().unwrap();
         lock.current_process = Some(child);
@@ -101,7 +106,6 @@ async fn video_handler(
         .unwrap()
 }
 
-// Re-add metadata function (simplified for brevity)
 pub async fn get_metadata(path: &str) -> Result<serde_json::Value, String> {
     let output = Command::new("ffprobe")
         .args(&["-v", "quiet", "-print_format", "json", "-show_streams", path])
@@ -110,4 +114,20 @@ pub async fn get_metadata(path: &str) -> Result<serde_json::Value, String> {
         .map_err(|e| e.to_string())?;
 
     Ok(serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?)
+}
+
+pub async fn take_snapshot(path: &str, time: f64, out_path: &str) -> Result<(), String> {
+    Command::new("ffmpeg")
+        .args(&[
+            "-ss", &time.to_string(),
+            "-i", path,
+            "-frames:v", "1",
+            "-q:v", "2",
+            out_path,
+            "-y"
+        ])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
