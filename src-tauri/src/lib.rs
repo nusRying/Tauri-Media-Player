@@ -1,49 +1,51 @@
-mod player;
+mod server;
 
-use player::{Player, PlayerState};
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, Runtime, Window};
-
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
+use tauri::Manager;
 
 #[tauri::command]
-async fn init_player<R: Runtime>(
-    window: Window<R>,
-    state: tauri::State<'_, PlayerState>,
-) -> Result<(), String> {
-    let mut player_lock = state.0.lock().unwrap();
-    if player_lock.is_none() {
-        let player = Player::new();
-        player.set_window_handle(&window);
-        *player_lock = Some(player);
-    }
+async fn create_pip_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let _window = tauri::WebviewWindowBuilder::new(
+        &app,
+        "pip",
+        tauri::WebviewUrl::App(url.into())
+    )
+    .title("PiP Mode")
+    .inner_size(480.0, 270.0)
+    .always_on_top(true)
+    .decorations(false)
+    .transparent(true)
+    .shadow(true)
+    .build()
+    .map_err(|e| e.to_string())?;
+
     Ok(())
 }
 
 #[tauri::command]
-async fn play_file(
-    path: String,
-    state: tauri::State<'_, PlayerState>,
-) -> Result<(), String> {
-    let player_lock = state.0.lock().unwrap();
-    if let Some(player) = player_lock.as_ref() {
-        player.mpv.playlist_load_files(&[(&path, libmpv2::FileState::Replace, None)]).map_err(|e| e.to_string())?;
-    } else {
-        return Err("Player not initialized".to_string());
-    }
-    Ok(())
+async fn get_video_metadata(path: String) -> Result<serde_json::Value, String> {
+    server::get_metadata(&path).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let stream_state = Arc::new(Mutex::new(server::StreamState {
+        current_process: None,
+    }));
+
     tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(PlayerState(Arc::new(Mutex::new(None))))
-        .invoke_handler(tauri::generate_handler![greet, init_player, play_file])
+        .setup(move |_app| {
+            let server_state = stream_state.clone();
+            tauri::async_runtime::spawn(async move {
+                server::start_server(14444, server_state).await;
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![create_pip_window, get_video_metadata])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
